@@ -55,6 +55,17 @@ services:
       # Largest file read_file will pull into the conversation.
       SYNOLOGY_MAX_READ_BYTES: "1048576"
 
+      # --- File uploads (create_upload_url) -----------------------------------
+      # Public https address of this server, as set in the reverse proxy.
+      # Empty disables uploads. Example: https://mcp.mynas.synology.me
+      SYNOLOGY_PUBLIC_URL: ""
+      # Comma-separated folders uploads may go to. Empty: same as ALLOWED_PATHS.
+      SYNOLOGY_UPLOAD_PATHS: ""
+      # Largest file accepted, in bytes (200 MB).
+      SYNOLOGY_UPLOAD_MAX_BYTES: "209715200"
+      # Lifetime of each one-time URL.
+      SYNOLOGY_UPLOAD_TTL_SECONDS: "900"
+
       # --- Transport ----------------------------------------------------------
       SYNOLOGY_MCP_TRANSPORT: "http"
       HOST: "0.0.0.0"
@@ -62,6 +73,9 @@ services:
       # REQUIRED. Clients must send "Authorization: Bearer <token>"; the server
       # refuses to start without one. Generate one with: openssl rand -hex 32
       SYNOLOGY_MCP_TOKEN: ""
+
+      # Sessions with no activity for this long are dropped from memory.
+      SYNOLOGY_MCP_SESSION_IDLE_MINUTES: "60"
 
       # --- Reliability --------------------------------------------------------
       SYNOLOGY_REQUEST_TIMEOUT_MS: "30000"

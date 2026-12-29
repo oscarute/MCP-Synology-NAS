@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type Server as HttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { DsmClient } from "./client.js";
@@ -10,10 +10,20 @@ import {
   createMcpServer,
   visibleTools,
 } from "./server.js";
+import { UploadManager } from "./uploads.js";
 
-type Session = { server: Server; transport: StreamableHTTPServerTransport };
+type Session = {
+  server: Server;
+  transport: StreamableHTTPServerTransport;
+  lastUsed: number;
+  /** Requests in flight, open event streams included. */
+  open: number;
+};
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const BODY_TIMEOUT_MS = 5 * 60 * 1000;
+/** Long enough for a 200 MB upload over a slow line. */
+const UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -28,6 +38,12 @@ function readBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
+    // The server-wide limit is raised for uploads; MCP bodies keep Node's 5 min.
+    const timer = setTimeout(() => {
+      reject(new Error("Timed out receiving the request body."));
+      req.destroy();
+    }, BODY_TIMEOUT_MS);
+    req.on("close", () => clearTimeout(timer));
 
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
@@ -72,7 +88,11 @@ function isAuthorized(req: IncomingMessage, config: AppConfig): boolean {
 export async function startHttpServer(
   client: DsmClient,
   config: AppConfig,
-): Promise<void> {
+): Promise<HttpServer> {
+  const uploads = config.uploads && config.policy.uploadsEnabled
+    ? new UploadManager(config.uploads)
+    : undefined;
+  await uploads?.start();
   const sessions = new Map<string, Session>();
 
   const httpServer = createServer((req, res) => {
@@ -84,6 +104,29 @@ export async function startHttpServer(
       }
     });
   });
+
+  if (uploads) httpServer.requestTimeout = UPLOAD_TIMEOUT_MS;
+
+  // Most clients never close their session, so without this every conversation
+  // would stay in memory until the next restart.
+  const reaper = setInterval(() => {
+    const limit = Date.now() - config.sessionIdleMs;
+    for (const [id, session] of sessions) {
+      if (session.open > 0 || session.lastUsed > limit) continue;
+      sessions.delete(id);
+      void session.transport.close().catch(() => undefined);
+    }
+  }, Math.min(60_000, config.sessionIdleMs));
+  reaper.unref();
+
+  function track(session: Session, res: ServerResponse): void {
+    session.open += 1;
+    session.lastUsed = Date.now();
+    res.once("close", () => {
+      session.open -= 1;
+      session.lastUsed = Date.now();
+    });
+  }
 
   async function handle(
     req: IncomingMessage,
@@ -108,6 +151,13 @@ export async function startHttpServer(
       return;
     }
 
+    // Authenticated by its own one-time token, never by the MCP bearer token.
+    const uploadId = uploads && UploadManager.matchPath(path);
+    if (uploads && uploadId) {
+      await uploads.handle({ client, policy: config.policy }, uploadId, req, res);
+      return;
+    }
+
     if (!isMcpPath) {
       sendJson(res, 404, { error: `Not found: ${path}` });
       return;
@@ -127,6 +177,7 @@ export async function startHttpServer(
       typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
 
     if (existing) {
+      track(existing, res);
       const body = req.method === "POST" ? await readBody(req) : undefined;
       await existing.transport.handleRequest(req, res, body);
       return;
@@ -157,13 +208,15 @@ export async function startHttpServer(
 
     // A new session: build the server first so the transport callback can
     // close over it without a self-referential initializer.
-    const mcpServer = createMcpServer(client, config);
+    const mcpServer = createMcpServer(client, config, uploads);
     let transport: StreamableHTTPServerTransport;
 
     transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (id: string): void => {
-        sessions.set(id, { server: mcpServer, transport });
+        const session = { server: mcpServer, transport, lastUsed: Date.now(), open: 0 };
+        sessions.set(id, session);
+        track(session, res);
       },
     });
 
@@ -193,6 +246,8 @@ export async function startHttpServer(
       await session.transport.close().catch(() => undefined);
     }
     sessions.clear();
+    clearInterval(reaper);
+    uploads?.stop();
     await client.logout();
     httpServer.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 5000).unref();
@@ -200,4 +255,6 @@ export async function startHttpServer(
 
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
   process.on("SIGINT", () => void shutdown("SIGINT"));
+
+  return httpServer;
 }

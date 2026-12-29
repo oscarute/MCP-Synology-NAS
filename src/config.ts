@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { SecurityPolicy } from "./security.js";
 
 export type DsmCredentials = {
@@ -11,6 +13,15 @@ export type DsmCredentials = {
   maxRetries: number;
 };
 
+export type UploadConfig = {
+  /** Public origin (and optional prefix) the upload URLs are built on. */
+  publicUrl: string;
+  maxBytes: number;
+  ttlMs: number;
+  ratePerMinute: number;
+  tempDir: string;
+};
+
 export type AppConfig = {
   credentials: DsmCredentials;
   policy: SecurityPolicy;
@@ -18,6 +29,9 @@ export type AppConfig = {
   port: number;
   host: string;
   mcpToken?: string;
+  sessionIdleMs: number;
+  /** Absent when uploads are not configured or the transport is stdio. */
+  uploads?: UploadConfig;
   logLevel: string;
 };
 
@@ -92,6 +106,25 @@ function normalizeBaseUrl(raw: string): string {
   return parsed.origin;
 }
 
+/** Upload tokens travel to this address, so plain HTTP is only for localhost. */
+function publicUrl(): string | undefined {
+  const raw = str("SYNOLOGY_PUBLIC_URL");
+  if (!raw) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new ConfigError(
+      `SYNOLOGY_PUBLIC_URL must be a full URL such as https://mcp.mynas.synology.me, received "${raw}".`,
+    );
+  }
+  const local = ["localhost", "127.0.0.1"].includes(parsed.hostname);
+  if (parsed.protocol !== "https:" && !(local && parsed.protocol === "http:")) {
+    throw new ConfigError("SYNOLOGY_PUBLIC_URL must use https.");
+  }
+  return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+}
+
 export function loadConfig(): AppConfig {
   const rawUrl = str("SYNOLOGY_URL");
   if (!rawUrl) {
@@ -125,7 +158,12 @@ export function loadConfig(): AppConfig {
     );
   }
 
+  // Uploads arrive on the HTTP server, so stdio cannot offer them.
+  const uploadUrl = transport === "http" ? publicUrl() : undefined;
+
   const policy = new SecurityPolicy({
+    uploadsEnabled: uploadUrl !== undefined,
+    uploadPaths: pathList("SYNOLOGY_UPLOAD_PATHS"),
     readOnly: bool("SYNOLOGY_READONLY", true),
     allowDelete: bool("SYNOLOGY_ALLOW_DELETE", false),
     allowSystemControl: bool("SYNOLOGY_ALLOW_SYSTEM_CONTROL", false),
@@ -151,6 +189,18 @@ export function loadConfig(): AppConfig {
     port: int("PORT", 3000, 1),
     host: str("HOST") ?? "0.0.0.0",
     mcpToken,
+    sessionIdleMs: int("SYNOLOGY_MCP_SESSION_IDLE_MINUTES", 60, 1) * 60_000,
+    uploads: uploadUrl
+      ? {
+          publicUrl: uploadUrl,
+          maxBytes: int("SYNOLOGY_UPLOAD_MAX_BYTES", 200 * 1024 * 1024, 1),
+          ttlMs: int("SYNOLOGY_UPLOAD_TTL_SECONDS", 900, 1) * 1000,
+          ratePerMinute: int("SYNOLOGY_UPLOAD_RATE_PER_MINUTE", 30, 1),
+          tempDir:
+            str("SYNOLOGY_UPLOAD_TEMP_DIR") ??
+            join(tmpdir(), "synology-mcp-uploads"),
+        }
+      : undefined,
     logLevel: str("LOG_LEVEL") ?? "info",
   };
 }

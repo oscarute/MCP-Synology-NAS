@@ -43,7 +43,10 @@ the read-only heuristics the curated tools apply.
 | Tool | Purpose |
 | --- | --- |
 | `create_folder` | Create folders, optionally with parents |
-| `write_file` | Upload text or base64 content to a file |
+| `create_upload_url` | One-time URL to upload a binary or large file with `curl` |
+| `write_file` | Create a small text file from content in the call |
+| `edit_file` | Replace one exact passage of a text file |
+| `append_file` | Add text to the end of a text file |
 | `rename_file` | Rename in place |
 | `move_files` / `copy_files` | Relocate or duplicate, waiting for completion |
 | `delete_files` | Permanent delete, separately gated |
@@ -143,7 +146,8 @@ until then searches can fail for that account.
 | `SYNOLOGY_ALLOW_GENERIC_API` | `false` | `call_dsm_api` is hidden |
 | `SYNOLOGY_ALLOWED_PATHS` | empty | Restrict File Station to specific folders |
 | `SYNOLOGY_DENIED_PATHS` | empty | Always-blocked folders |
-| `SYNOLOGY_MAX_READ_BYTES` | `1048576` | Cap on inline file reads |
+| `SYNOLOGY_MAX_READ_BYTES` | `1048576` | Cap on inline file reads and on files edited in place |
+| `SYNOLOGY_UPLOAD_PATHS` | empty | Restrict `create_upload_url` further, to these folders |
 
 Paths are validated before every File Station call. Traversal segments are
 rejected outright rather than resolved, because a resolved path can still
@@ -165,6 +169,61 @@ front of it authenticates clients.
    `SYNOLOGY_ALLOWED_PATHS` to one or two working folders.
 3. **Operations.** Enable delete, system control or the generic bridge only
    once you trust the setup.
+
+## Uploading files
+
+`write_file` carries the content inside the tool call, which stops being
+practical at a few KB. For images, video or anything over 20 KB the client
+asks `create_upload_url` for a one-time URL and sends the raw file to it:
+
+```bash
+curl -sS -X PUT -H 'x-upload-token: <token>' -T ./clip.mp4 \
+  'https://mcp.mynas.synology.me/upload/<id>'
+```
+
+To enable it, set `SYNOLOGY_PUBLIC_URL` to the public address of the server,
+and allow that host in the network settings of the environment that runs
+`curl` (in Claude, the allowed domains of code execution or of the cloud
+environment). It needs HTTP mode and `SYNOLOGY_READONLY=false`; otherwise the
+tool is hidden and the endpoint does not exist.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `SYNOLOGY_PUBLIC_URL` | empty | Public `https` address; empty disables uploads |
+| `SYNOLOGY_UPLOAD_MAX_BYTES` | `209715200` | Largest file accepted (200 MB) |
+| `SYNOLOGY_UPLOAD_TTL_SECONDS` | `900` | Lifetime of each URL |
+| `SYNOLOGY_UPLOAD_RATE_PER_MINUTE` | `30` | Requests to the endpoint, from all clients together |
+| `SYNOLOGY_UPLOAD_TEMP_DIR` | system temp | Where files wait to be verified, inside the container |
+
+How it is protected:
+
+- The token is 32 random bytes, works once and is bound to the path, size and
+  SHA-256 given when the URL was created. It travels in a header, so it does
+  not end up in proxy access logs, and only its hash is kept in memory.
+- The file is streamed to a temporary file in the container, never into a
+  shared folder. Only when its size and SHA-256 match is it sent to DSM.
+- The path policy, links leading out of the shared folder and `overwrite` are
+  all checked again at that point.
+- A failed upload spends the URL and leaves no temporary file. A restart
+  forgets pending URLs; ask for another one.
+
+| Status | `error` | Meaning |
+| --- | --- | --- |
+| 201 | | Stored; returns `path`, `size` and `sha256` |
+| 400 | `size_mismatch`, `upload_interrupted` | Fewer bytes than declared |
+| 401 | `token_missing`, `token_invalid` | The URL is not spent |
+| 403 | `path_refused` | The path is no longer allowed |
+| 409 | `file_exists` | The file exists and `overwrite` is false |
+| 410 | `token_expired`, `token_used` | Ask for a new URL |
+| 413 | `size_exceeded` | More bytes than declared |
+| 422 | `sha256_mismatch` | The content is not the declared one |
+| 429 | `rate_limited`, `busy` | Retry with the same URL |
+| 502, 507 | `storage_failed`, `no_space` | DSM or the disk refused the file |
+
+DSM offers no documented atomic write. Uploads and edits hand DSM the complete
+file in one call and then check the stored size, and edits of the same file
+through this server are queued, but another program could still write to the
+file at the same moment. `expected_sha256` narrows that window.
 
 ## Installation
 
@@ -258,11 +317,13 @@ rules, in this order:
 | Action | Source | Purpose |
 | --- | --- | --- |
 | Allow | `160.79.104.0/21` | Anthropic's outbound range, used by Claude connectors |
+| Allow | `153.61.208.0/20` | Anthropic's second outbound range |
 | Allow | `192.168.1.0/24` | Your local network; adjust it to your own subnet |
 | Deny | All | Everything else |
 
-Anthropic may change its IP ranges; check its documentation if the
-connector stops reaching the server.
+Anthropic may change its IP ranges; check its
+[list of outbound addresses](https://platform.claude.com/docs/en/api/ip-addresses)
+if the connector stops reaching the server.
 
 **2. Reverse Proxy.** Create a rule named `MCP`:
 
@@ -299,6 +360,7 @@ that needs to reach DSM, use a private overlay network or a tunnel instead:
 | Path | Purpose |
 | --- | --- |
 | `POST /` or `POST /mcp` | MCP Streamable HTTP endpoint |
+| `PUT /upload/<id>` | File upload, authenticated by its own one-time token |
 | `GET /healthz` | Liveness, active sessions, exposed tool count, active policy |
 
 `/healthz` reports the policy in force, so the running security posture is
@@ -309,6 +371,9 @@ auditable without reading the container environment.
 - **Session renewal.** DSM invalidates sessions on idle timeout, duplicate
   login and reboot. The client detects codes 106, 107 and 119, re-authenticates
   once and replays the call, so this never surfaces as a tool failure.
+- **Idle sessions.** Most clients never close their MCP session, so the server
+  drops those idle for `SYNOLOGY_MCP_SESSION_IDLE_MINUTES` (60 by default).
+  Clients then start a new one on their own.
 - **API discovery.** Endpoint paths and version ranges are read from
   `SYNO.API.Info` at runtime and cached, so the same build works across DSM 6
   and DSM 7 and against APIs that moved between CGI handlers.
@@ -319,6 +384,15 @@ auditable without reading the container environment.
 - **Error messages.** DSM returns numeric codes inside a 200 OK body, and the
   same number means different things per API family. Codes are translated
   against the correct table and phrased as something you can act on.
+
+## Development
+
+```bash
+npm ci
+npm test
+```
+
+The tests run the real HTTP server and an MCP client against a simulated DSM.
 
 ## Reference
 

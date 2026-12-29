@@ -2,6 +2,7 @@ node_modules
 dist
 .git
 .github
+test
 .env
 .env.local
 *.log

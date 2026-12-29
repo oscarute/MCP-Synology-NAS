@@ -11,6 +11,7 @@ import { formatError } from "./errors.js";
 import { PolicyError, type SecurityPolicy } from "./security.js";
 import type { ToolContext, ToolDef } from "./tool.js";
 import { allTools, buildToolIndex } from "./tools/index.js";
+import type { UploadManager } from "./uploads.js";
 
 export const SERVER_NAME = "synology";
 // package.json is the single source of the version; it sits next to dist/.
@@ -27,6 +28,7 @@ export const SERVER_VERSION: string = JSON.parse(
 function isAvailable(tool: ToolDef, policy: SecurityPolicy): boolean {
   if (policy.readOnly && !tool.readOnly) return false;
   if (!policy.allowGenericApi && tool.name === "call_dsm_api") return false;
+  if (!policy.uploadsEnabled && tool.name === "create_upload_url") return false;
   return true;
 }
 
@@ -37,11 +39,12 @@ export function visibleTools(policy: SecurityPolicy): ToolDef[] {
 export function createMcpServer(
   client: DsmClient,
   config: AppConfig,
+  uploads?: UploadManager,
 ): Server {
   const policy = config.policy;
   const tools = visibleTools(policy);
   const index = buildToolIndex(tools);
-  const context: ToolContext = { client, policy };
+  const context: ToolContext = { client, policy, uploads };
 
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -80,7 +83,9 @@ export function createMcpServer(
               ? `The tool "${request.params.name}" exists but is disabled by the current safety policy. ${
                   policy.readOnly
                     ? "The server is in read-only mode; set SYNOLOGY_READONLY=false to enable writes."
-                    : "Enable the matching SYNOLOGY_ALLOW_* setting to use it."
+                    : request.params.name === "create_upload_url"
+                      ? "Set SYNOLOGY_PUBLIC_URL to the server's public https address to use it (HTTP mode only)."
+                      : "Enable the matching SYNOLOGY_ALLOW_* setting to use it."
                 }`
               : `Unknown tool: ${request.params.name}`,
           },
