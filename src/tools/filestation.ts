@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { DsmClient } from "../client.js";
 import { SynologyError } from "../errors.js";
-import { defineTool, humanBytes, isoTime, pathParam } from "../tool.js";
+import { type ToolContext, defineTool, humanBytes, isoTime, pathParam } from "../tool.js";
 
 /** Shape of a File Station file/folder entry, trimmed to the useful fields. */
 type FileEntry = {
@@ -139,6 +139,71 @@ async function folderSizeByListing(
   return totals;
 }
 
+/** Accepts "pdf", ".pdf" and "*.pdf". */
+const bareExtension = (ext: string): string => ext.trim().replace(/^\*?\./, "");
+
+/**
+ * DSM ends some searches at once with no `total`, as if nothing matched, while
+ * an identical search finds the files. Asking the same task again does not
+ * help, only a new one does.
+ */
+const SEARCH_ATTEMPTS = 6;
+
+type SearchResult = {
+  files: FileEntry[];
+  total: number;
+  finished: boolean;
+  /** Finished without a total, so the empty result cannot be trusted. */
+  blank: boolean;
+};
+
+/** Starts a background search, polls it and removes it from the NAS. */
+async function runSearch(
+  ctx: ToolContext,
+  criteria: Record<string, unknown>,
+  limit: number,
+  deadline: number,
+): Promise<SearchResult> {
+  const api = "SYNO.FileStation.Search";
+  const { taskid } = await ctx.client.request<{ taskid: string }>(
+    api,
+    "start",
+    criteria,
+  );
+  const result: SearchResult = {
+    files: [],
+    total: 0,
+    finished: false,
+    blank: false,
+  };
+  try {
+    while (Date.now() < deadline) {
+      const page = await ctx.client.request<{
+        finished: boolean;
+        files?: FileEntry[];
+        total?: number;
+      }>(api, "list", {
+        taskid,
+        offset: 0,
+        limit,
+        additional: DEFAULT_ADDITIONAL,
+      });
+      result.files = page.files ?? [];
+      result.total = page.total ?? 0;
+      result.finished = page.finished === true;
+      result.blank = result.finished && page.total === undefined;
+      if (result.finished) break;
+      await new Promise((resolve) => setTimeout(resolve, 700));
+    }
+    return result;
+  } finally {
+    // stop alone keeps the task's result database on the NAS.
+    for (const method of ["stop", "clean"]) {
+      await ctx.client.request(api, method, { taskid }).catch(() => undefined);
+    }
+  }
+}
+
 export const fileStationReadTools = [
   defineTool({
     name: "list_shared_folders",
@@ -188,7 +253,9 @@ export const fileStationReadTools = [
       filterExtensions: z
         .array(z.string())
         .optional()
-        .describe("Only return files with these extensions, e.g. ['pdf','docx']"),
+        .describe(
+          "Only return files with these extensions, e.g. ['pdf','docx']; subfolders are left out",
+        ),
       onlyFolders: z.boolean().default(false),
     }),
     handler: async (ctx, args) => {
@@ -204,9 +271,14 @@ export const fileStationReadTools = [
         sort_by: args.sortBy,
         sort_direction: args.sortDirection,
         additional: DEFAULT_ADDITIONAL,
-        filetype: args.onlyFolders ? "dir" : "all",
+        filetype: args.onlyFolders
+          ? "dir"
+          : args.filterExtensions?.length
+            ? "file"
+            : "all",
+        // Comma-separated globs; a JSON array makes DSM answer HTTP 502.
         pattern: args.filterExtensions?.length
-          ? pathParam(args.filterExtensions.map((ext) => `*.${ext.replace(/^\./, "")}`))
+          ? args.filterExtensions.map((ext) => `*.${bareExtension(ext)}`).join(",")
           : undefined,
       });
 
@@ -270,70 +342,44 @@ export const fileStationReadTools = [
     handler: async (ctx, args) => {
       const folder = ctx.policy.assertPathAllowed(args.path);
 
-      // DSM search is asynchronous: start it, poll, then always clean up the
-      // task so repeated searches do not accumulate on the NAS.
-      const started = await ctx.client.request<{ taskid: string }>(
-        "SYNO.FileStation.Search",
-        "start",
-        {
-          folder_path: folder,
-          recursive: args.recursive,
-          pattern: args.pattern,
-          extension: args.extensions?.length
-            ? args.extensions.map((e) => e.replace(/^\./, "")).join(",")
-            : undefined,
-          filetype: args.fileType,
-          size_from: args.minSizeBytes,
-          size_to: args.maxSizeBytes,
-          mtime_from: args.modifiedAfter
-            ? Math.floor(new Date(args.modifiedAfter).getTime() / 1000)
-            : undefined,
-        },
-      );
-
-      const taskId = started.taskid;
+      const criteria = {
+        folder_path: folder,
+        recursive: args.recursive,
+        // DSM finds nothing when the other filters come without a pattern.
+        pattern: args.pattern || "*",
+        extension: args.extensions?.length
+          ? args.extensions.map(bareExtension).join(",")
+          : undefined,
+        filetype: args.fileType,
+        size_from: args.minSizeBytes,
+        size_to: args.maxSizeBytes,
+        mtime_from: args.modifiedAfter
+          ? Math.floor(new Date(args.modifiedAfter).getTime() / 1000)
+          : undefined,
+      };
       const deadline = Date.now() + args.timeoutSeconds * 1000;
 
-      try {
-        let finished = false;
-        let result: { files: FileEntry[]; total: number } = {
-          files: [],
-          total: 0,
-        };
+      let result = await runSearch(ctx, criteria, args.limit, deadline);
+      for (
+        let attempt = 1;
+        attempt < SEARCH_ATTEMPTS && result.blank && Date.now() < deadline;
+        attempt++
+      ) {
+        result = await runSearch(ctx, criteria, args.limit, deadline);
+      }
 
-        while (Date.now() < deadline) {
-          const page = await ctx.client.request<{
-            finished: boolean;
-            files: FileEntry[];
-            total: number;
-          }>("SYNO.FileStation.Search", "list", {
-            taskid: taskId,
-            offset: 0,
-            limit: args.limit,
-            additional: DEFAULT_ADDITIONAL,
-          });
-
-          result = { files: page.files ?? [], total: page.total ?? 0 };
-          finished = page.finished === true;
-          if (finished) break;
-          await new Promise((resolve) => setTimeout(resolve, 700));
-        }
-
-        return {
-          searchRoot: folder,
-          complete: finished,
-          total: result.total,
-          returned: result.files.length,
-          note: finished
+      return {
+        searchRoot: folder,
+        complete: result.finished && !result.blank,
+        total: result.total,
+        returned: result.files.length,
+        note: result.blank
+          ? "DSM ended the search without reporting a result, which it sometimes does even when files match. There may be matches: repeat the search or use list_files."
+          : result.finished
             ? undefined
             : "The DSM search was still running when the timeout elapsed; these are partial results. Narrow the pattern or raise timeoutSeconds.",
-          files: result.files.map(summarizeEntry),
-        };
-      } finally {
-        await ctx.client
-          .request("SYNO.FileStation.Search", "stop", { taskid: taskId })
-          .catch(() => undefined);
-      }
+        files: result.files.map(summarizeEntry),
+      };
     },
   }),
 

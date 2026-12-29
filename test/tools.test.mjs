@@ -119,3 +119,47 @@ test("SYNOLOGY_PUBLIC_URL must be https and enables uploads", () => {
     assert.equal(c.policy.uploadsEnabled, true);
   } finally { process.env = saved; }
 });
+
+const seed = () => {
+  for (const name of ["a.pdf", "b.TXT", "c.txt", "d.mp4"]) s.dsm.files.set(`/Dropbox/${name}`, Buffer.from("x"));
+};
+const names = (r) => r.files.map((f) => f.name).sort();
+
+test("list_files filters by extension, in any spelling, without folders", async () => {
+  seed();
+  s.dsm.folders.add("/Dropbox/folder.pdf");
+  try {
+    const r = await s.call("list_files", { path: "/Dropbox", filterExtensions: ["pdf", ".txt", "*.none"] });
+    assert.deepEqual(names(r), ["a.pdf", "b.TXT", "c.txt"]);
+    assert.deepEqual(names(await s.call("list_files", { path: "/Dropbox" })), ["AI", "a.pdf", "b.TXT", "c.txt", "d.mp4", "folder.pdf"]);
+  } finally { s.dsm.folders.delete("/Dropbox/folder.pdf"); }
+});
+
+test("search_files finds by extension alone, by pattern, and by both", async () => {
+  seed();
+  const search = async (args) => names(await s.call("search_files", { path: "/Dropbox", ...args }));
+  assert.deepEqual(await search({ extensions: ["pdf", ".mp4"] }), ["a.pdf", "d.mp4"]);
+  assert.deepEqual(await search({ pattern: "a" }), ["AI", "a.pdf"]);
+  assert.deepEqual(await search({ pattern: "a", extensions: ["pdf"] }), ["a.pdf"]);
+  assert.equal(s.dsm.searches.size, 0, "tasks must not stay on the NAS");
+});
+
+test("search_files retries searches DSM ends without a result", async () => {
+  seed();
+  s.dsm.blankSearches = 3;
+  const r = await s.call("search_files", { path: "/Dropbox", extensions: ["pdf"] });
+  assert.deepEqual(names(r), ["a.pdf"]);
+  assert.equal(r.complete, true);
+
+  s.dsm.blankSearches = 100;
+  const blank = await s.call("search_files", { path: "/Dropbox", extensions: ["pdf"] });
+  assert.equal(blank.complete, false);
+  assert.match(blank.note, /may be matches/);
+
+  s.dsm.blankSearches = 0;
+  const starts = s.dsm.searchStarts;
+  const none = await s.call("search_files", { path: "/Dropbox", extensions: ["zip"] });
+  assert.equal(none.complete, true);
+  assert.equal(none.total, 0);
+  assert.equal(s.dsm.searchStarts, starts + 1, "a real empty result is not retried");
+});

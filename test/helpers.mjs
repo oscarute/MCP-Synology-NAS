@@ -15,6 +15,7 @@ export const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const APIS = [
   "SYNO.API.Auth",
   "SYNO.FileStation.List",
+  "SYNO.FileStation.Search",
   "SYNO.FileStation.Upload",
   "SYNO.FileStation.Download",
   "SYNO.DownloadStation.Task",
@@ -32,6 +33,10 @@ async function startFakeDsm() {
     /** DSM error codes to answer the next uploads with */
     uploadErrors: [],
     beforeUpload: null,
+    searches: new Map(),
+    searchStarts: 0,
+    /** How many of the next searches end without a result */
+    blankSearches: 0,
   };
 
   const getinfo = (paths) =>
@@ -48,6 +53,14 @@ async function startFakeDsm() {
           real_path: link ? path.replace(link[0], link[1]) : `/volume1${path}`,
         },
       };
+    });
+
+  const children = (folder) =>
+    [...dsm.folders, ...dsm.files.keys()].filter((p) => p.startsWith(folder + "/") && !p.slice(folder.length + 1).includes("/"));
+  const matches = (name, patterns) =>
+    patterns.split(",").some((p) => {
+      const glob = /[*?]/.test(p) ? p : `*${p}*`;
+      return new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`, "i").test(name);
     });
 
   const server = createServer(async (req, res) => {
@@ -72,6 +85,27 @@ async function startFakeDsm() {
     if (call === "SYNO.FileStation.List/getinfo") {
       return ok({ files: getinfo(JSON.parse(params.get("path"))) });
     }
+    if (call === "SYNO.FileStation.List/list") {
+      const pattern = params.get("pattern");
+      // Real DSM fails this way when the pattern is not plain text.
+      if (pattern?.startsWith("[")) { res.statusCode = 502; return res.end("<html>Bad Gateway</html>"); }
+      const files = getinfo(children(params.get("folder_path")))
+        .filter((f) => !pattern || matches(f.name, pattern))
+        .filter((f) => params.get("filetype") !== "file" || !f.isdir);
+      return ok({ total: files.length, files });
+    }
+    if (call === "SYNO.FileStation.Search/start") {
+      const taskid = `t${++dsm.searchStarts}`;
+      const pattern = params.get("pattern");
+      const extension = params.get("extension");
+      const files = getinfo(children(params.get("folder_path")))
+        .filter((f) => pattern && matches(f.name, pattern))
+        .filter((f) => !extension || (!f.isdir && extension.split(",").includes(f.name.split(".").pop())));
+      dsm.searches.set(taskid, dsm.blankSearches-- > 0 ? { finished: true } : { finished: true, total: files.length, files });
+      return ok({ taskid });
+    }
+    if (call === "SYNO.FileStation.Search/list") return ok(dsm.searches.get(params.get("taskid")));
+    if (call === "SYNO.FileStation.Search/clean") { dsm.searches.delete(params.get("taskid")); return ok({}); }
     if (call === "SYNO.FileStation.Download/download") {
       res.setHeader("content-type", "application/octet-stream");
       return res.end(dsm.files.get(JSON.parse(params.get("path"))[0]));
