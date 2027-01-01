@@ -66,6 +66,9 @@ the read-only heuristics the curated tools apply.
 | `control_download_task` | Pause, resume or remove tasks |
 | `get_download_station_info` | Version, throughput and schedule |
 
+Downloads stay in `waiting` at 0% until the DSM account has a default download
+folder. See [Preparing the DSM account](#preparing-the-dsm-account).
+
 ### Synology Photos
 
 | Tool | Purpose |
@@ -132,9 +135,8 @@ safe ones and every dangerous capability is opt-in.
 **Layer 1 — the DSM account.** Create a dedicated non-administrator user in
 DSM and grant it only the shared folders it needs. Nothing this server does can
 exceed what that account is allowed to do. Never point it at an admin account.
-Sign in to DSM once with the new account and open File Station: DSM only
-creates a user's File Station profile on its first interactive login, and
-until then searches can fail for that account.
+Then sign in with it once, as described in
+[Preparing the DSM account](#preparing-the-dsm-account).
 
 **Layer 2 — the policy switches.** Independent of DSM permissions:
 
@@ -231,6 +233,27 @@ The image is published on Docker Hub as
 [`oscarute/mcp-synology-nas`](https://hub.docker.com/r/oscarute/mcp-synology-nas)
 for x86-64 and ARM64 models; ARM64 is supported but has not been tested on
 real hardware. The steps below use only the DSM web interface.
+
+### Preparing the DSM account
+
+Some DSM applications only finish setting up a user the first time that user
+opens them, so sign in once with the account the server will use:
+
+1. In **Control Panel → User & Group**, create the dedicated non-administrator
+   user. Give it access to the shared folders it needs and to the applications
+   you want to use, such as File Station and Download Station.
+2. Open DSM in a private browser window and sign in as that user.
+3. Open **File Station**. Until this is done, searches can fail for the
+   account.
+4. If you use the download tools, open **Download Station** and choose a
+   default download folder when it asks for one. The user needs write access to
+   that folder. Until this is done, DSM accepts new downloads but leaves them
+   in `waiting` at 0%, even when `create_download_task` names a destination.
+5. Sign out.
+
+Repeat these steps if you ever recreate the user.
+
+### Installing the container
 
 1. In File Station, create a folder named `mcp-synology` inside the `docker`
    shared folder.

@@ -233,9 +233,12 @@ export const downloadStationTools = [
       if (args.action === "delete") {
         ctx.policy.assertDeletable("control_download_task(delete)");
         // force_complete moves the partial data to the destination, and DSM
-        // refuses it (405) for a task that has not downloaded anything yet.
+        // refuses it (405) for a task that has not downloaded anything yet or
+        // has already finished. A finished file is at its destination and
+        // stays there when its task is removed.
         const keeps = (task: DownloadTask) =>
           args.keepDownloadedData &&
+          task.status !== "finished" &&
           (task.additional?.transfer?.size_downloaded ?? 0) > 0;
         const result: TaskResult[] = [];
         for (const forceComplete of [true, false]) {
