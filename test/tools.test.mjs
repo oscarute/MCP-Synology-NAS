@@ -71,6 +71,13 @@ test("deletes a download that never started, and surfaces DSM's refusals", async
   assert.match((await s.call("control_download_task", { titles: ["stuck"], action: "delete" })).error, /"stuck".*405/);
 });
 
+test("deletes a finished download with the default options", async () => {
+  s.dsm.tasks = [{ id: "4", title: "done", status: "finished", size: 9, additional: { transfer: { size_downloaded: 9 } } }];
+  const r = await s.call("control_download_task", { titles: ["done"], action: "delete" });
+  assert.deepEqual(r.taskIds, ["4"]);
+  assert.equal(s.dsm.tasks.length, 0);
+});
+
 test("the MCP endpoint still requires its token", async () => {
   assert.equal((await fetch(s.base, { method: "POST" })).status, 401);
   assert.equal((await fetch(`${s.base}/other`, { headers: { authorization: `Bearer ${TOKEN}` } })).status, 404);

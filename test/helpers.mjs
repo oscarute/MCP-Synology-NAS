@@ -126,7 +126,7 @@ async function startFakeDsm() {
       const force = params.get("force_complete") === "true";
       return ok(params.get("id").split(",").map((id) => {
         const task = dsm.tasks.find((t) => t.id === id);
-        const error = task.locked || (force && !task.additional.transfer.size_downloaded) ? 405 : 0;
+        const error = task.locked || (force && (!task.additional.transfer.size_downloaded || task.status === "finished")) ? 405 : 0;
         if (!error) dsm.tasks = dsm.tasks.filter((t) => t.id !== id);
         return { id, error };
       }));
