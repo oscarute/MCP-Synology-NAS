@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { describeDsmError } from "../errors.js";
 import { defineTool, humanBytes } from "../tool.js";
 
 type DownloadTask = {
@@ -44,6 +45,27 @@ function summarizeTask(task: DownloadTask) {
     destination: detail.destination,
     source: detail.uri,
   };
+}
+
+type TaskResult = { id: string; error: number };
+
+/** DSM reports per-task failures inside a successful response. */
+function assertTasksSucceeded(
+  action: string,
+  tasks: DownloadTask[],
+  results: TaskResult[] | undefined,
+): void {
+  const failures = (Array.isArray(results) ? results : [])
+    .filter((result) => result.error)
+    .map((result) => {
+      const title = tasks.find((task) => task.id === result.id)?.title ?? result.id;
+      return `"${title}": ${describeDsmError(result.error, "download", "SYNO.DownloadStation.Task")} (DSM code ${result.error})`;
+    });
+  if (failures.length > 0) {
+    throw new Error(
+      `DSM could not ${action} ${failures.length} of ${tasks.length} tasks. ${failures.join("; ")}`,
+    );
+  }
 }
 
 const TASK_ADDITIONAL = "detail,transfer,file";
@@ -192,13 +214,13 @@ export const downloadStationTools = [
       const all = await ctx.client.request<{ tasks: DownloadTask[] }>(
         "SYNO.DownloadStation.Task",
         "list",
-        { offset: 0, limit: -1 },
+        { offset: 0, limit: -1, additional: "transfer" },
       );
-      const taskIds: string[] = [];
+      const selected: DownloadTask[] = [];
       const problems: string[] = [];
       for (const title of args.titles) {
         const matches = (all.tasks ?? []).filter((task) => task.title === title);
-        if (matches.length === 1) taskIds.push(matches[0].id);
+        if (matches.length === 1) selected.push(matches[0]);
         else problems.push(`"${title}" (${matches.length === 0 ? "no such task" : `${matches.length} tasks share this title`})`);
       }
       if (problems.length > 0) {
@@ -206,24 +228,41 @@ export const downloadStationTools = [
           `Refused: ${problems.join(", ")}. Call list_download_tasks and retry with the exact titles, or use the DSM interface for tasks with duplicate titles.`,
         );
       }
-      const ids = taskIds.join(",");
+      const taskIds = selected.map((task) => task.id);
 
       if (args.action === "delete") {
         ctx.policy.assertDeletable("control_download_task(delete)");
-        const result = await ctx.client.request(
-          "SYNO.DownloadStation.Task",
-          "delete",
-          { id: ids, force_complete: args.keepDownloadedData },
-        );
+        // force_complete moves the partial data to the destination, and DSM
+        // refuses it (405) for a task that has not downloaded anything yet.
+        const keeps = (task: DownloadTask) =>
+          args.keepDownloadedData &&
+          (task.additional?.transfer?.size_downloaded ?? 0) > 0;
+        const result: TaskResult[] = [];
+        for (const forceComplete of [true, false]) {
+          const group = selected.filter((task) => keeps(task) === forceComplete);
+          if (group.length === 0) continue;
+          result.push(
+            ...(await ctx.client.request<TaskResult[]>(
+              "SYNO.DownloadStation.Task",
+              "delete",
+              {
+                id: group.map((task) => task.id).join(","),
+                force_complete: forceComplete,
+              },
+            )),
+          );
+        }
+        assertTasksSucceeded("delete", selected, result);
         return { action: "delete", titles: args.titles, taskIds, result };
       }
 
       ctx.policy.assertWritable(`control_download_task(${args.action})`);
-      const result = await ctx.client.request(
+      const result = await ctx.client.request<TaskResult[]>(
         "SYNO.DownloadStation.Task",
         args.action,
-        { id: ids },
+        { id: taskIds.join(",") },
       );
+      assertTasksSucceeded(args.action, selected, result);
       return { action: args.action, titles: args.titles, taskIds, result };
     },
   }),

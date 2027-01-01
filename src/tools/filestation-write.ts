@@ -1,6 +1,92 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { defineTool, humanBytes, isoTime, pathParam } from "../tool.js";
 import type { ToolContext } from "../tool.js";
+import {
+  ConflictError,
+  assertNotRedirected,
+  storeFile,
+  withPathLock,
+} from "../files.js";
+import { UPLOAD_TOKEN_HEADER } from "../uploads.js";
+
+const TEXT_TYPE = "text/plain; charset=utf-8";
+
+const EXPECTED_SHA256 = z
+  .string()
+  .regex(/^[0-9a-fA-F]{64}$/, "must be 64 hexadecimal characters")
+  .optional()
+  .describe("Refuse the change unless the current file has this SHA-256");
+
+const sha256Hex = (bytes: Uint8Array): string =>
+  createHash("sha256").update(bytes).digest("hex");
+
+/** Reads a text file, transforms it and stores it whole, one writer at a time. */
+async function rewriteText(
+  ctx: ToolContext,
+  tool: string,
+  input: string,
+  expectedSha256: string | undefined,
+  transform: (text: string) => string,
+) {
+  ctx.policy.assertWritable(tool);
+  const path = ctx.policy.assertFileWritable(input);
+
+  return withPathLock(path, async () => {
+    const state = await assertNotRedirected(ctx, path);
+    if (!state.exists) throw new Error(`No such file on the NAS: ${path}`);
+    if (state.isDir) throw new Error(`${path} is a folder, not a file.`);
+    if (state.size > ctx.policy.maxReadBytes) {
+      throw new Error(
+        `${path} is ${humanBytes(state.size)}, above the ${humanBytes(ctx.policy.maxReadBytes)} limit for editing in place (SYNOLOGY_MAX_READ_BYTES).`,
+      );
+    }
+
+    // DSM rejects a download of an empty file on some builds; skip the trip.
+    const before =
+      state.size === 0
+        ? new Uint8Array()
+        : (
+            await ctx.client.requestBinary(
+              "SYNO.FileStation.Download",
+              "download",
+              { path: pathParam([path]), mode: "download" },
+            )
+          ).bytes;
+    if (before.length !== state.size) {
+      throw new Error(
+        `DSM returned ${before.length} of ${state.size} bytes of ${path}; nothing was changed.`,
+      );
+    }
+    const previousSha256 = sha256Hex(before);
+    if (expectedSha256 && expectedSha256.toLowerCase() !== previousSha256) {
+      throw new Error(
+        `${path} changed since it was read: its sha256 is ${previousSha256}. Nothing was written; read it again before editing.`,
+      );
+    }
+
+    let text: string;
+    try {
+      // ignoreBOM keeps a leading BOM in the text so it survives the rewrite.
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(before);
+    } catch {
+      throw new Error(`${path} is not UTF-8 text, so it cannot be edited in place.`);
+    }
+
+    const after = new Uint8Array(Buffer.from(transform(text), "utf-8"));
+    await storeFile(ctx, path, after, {
+      overwrite: true,
+      createParents: false,
+      contentType: TEXT_TYPE,
+    });
+    return {
+      path,
+      bytes: after.length,
+      previous_sha256: previousSha256,
+      sha256: sha256Hex(after),
+    };
+  });
+}
 
 /**
  * Copy, move, delete, compress and extract all run as DSM background tasks.
@@ -79,7 +165,7 @@ export const fileStationWriteTools = [
     name: "write_file",
     title: "Create or overwrite a file",
     description:
-      "Uploads text or base64 content to a file on the NAS. Use this to save notes, reports, exports or generated documents. Set overwrite to false to avoid replacing an existing file.",
+      "Creates a small text file on the NAS from content passed in the call, such as notes or short reports. For binaries, or anything over 20 KB, use create_upload_url instead. To change part of an existing file, use edit_file or append_file. With overwrite false, fails if the file already exists.",
     schema: z.object({
       path: z
         .string()
@@ -92,35 +178,18 @@ export const fileStationWriteTools = [
     handler: async (ctx, args) => {
       ctx.policy.assertWritable("write_file");
       const path = ctx.policy.assertPathAllowed(args.path);
-
-      const lastSlash = path.lastIndexOf("/");
-      const folder = lastSlash > 0 ? path.slice(0, lastSlash) : "/";
-      const filename = path.slice(lastSlash + 1);
-      if (!filename) {
+      if (path === "/") {
         throw new Error(`"${args.path}" does not end in a file name.`);
       }
 
-      const bytes =
-        args.encoding === "base64"
-          ? new Uint8Array(Buffer.from(args.content, "base64"))
-          : new Uint8Array(Buffer.from(args.content, "utf-8"));
-
-      await ctx.client.requestUpload(
-        "SYNO.FileStation.Upload",
-        "upload",
-        {
-          path: folder,
-          create_parents: args.createParents,
-          overwrite: args.overwrite ? "overwrite" : "skip",
-        },
-        {
-          filename,
-          bytes,
+      const bytes = new Uint8Array(Buffer.from(args.content, args.encoding));
+      await withPathLock(path, () =>
+        storeFile(ctx, path, bytes, {
+          overwrite: args.overwrite,
+          createParents: args.createParents,
           contentType:
-            args.encoding === "utf-8"
-              ? "text/plain; charset=utf-8"
-              : "application/octet-stream",
-        },
+            args.encoding === "utf-8" ? TEXT_TYPE : "application/octet-stream",
+        }),
       );
 
       return {
@@ -130,6 +199,103 @@ export const fileStationWriteTools = [
         overwrote: args.overwrite,
       };
     },
+  }),
+
+  defineTool({
+    name: "create_upload_url",
+    title: "Get a one-time URL to upload a file",
+    description:
+      "Creates a one-time URL to upload a file from your own code environment straight to the NAS over HTTPS. Use this instead of write_file for every binary (images, video, audio, PDF, ZIP) and for any file over 20 KB. Steps: 1) get the exact size in bytes and the sha256 of the local file (stat, sha256sum); 2) call this tool; 3) run the returned curl command with the real local path. The server checks size and sha256 before storing anything. The URL works once, even if the upload fails, and expires in minutes: on an error, call this tool again. Requires network access from your environment to the host of upload_url.",
+    schema: z.object({
+      path: z
+        .string()
+        .describe("Full destination file path, e.g. /Documents/clip.mp4"),
+      size: z.number().int().min(1).describe("Exact file size in bytes"),
+      sha256: z
+        .string()
+        .regex(/^[0-9a-fA-F]{64}$/, "must be 64 hexadecimal characters")
+        .describe("SHA-256 of the file, in hex"),
+      overwrite: z
+        .boolean()
+        .default(false)
+        .describe("Replace an existing file; checked again when the upload ends"),
+      createParents: z.boolean().default(true),
+    }),
+    handler: async (ctx, args) => {
+      ctx.policy.assertWritable("create_upload_url");
+      const path = ctx.policy.assertUploadPathAllowed(args.path);
+      if (!ctx.uploads) {
+        throw new Error("Uploads are not configured. Set SYNOLOGY_PUBLIC_URL.");
+      }
+      const state = await assertNotRedirected(ctx, path);
+      if (state.exists && state.isDir) {
+        throw new Error(`"${path}" is a folder, not a file.`);
+      }
+      if (state.exists && !args.overwrite) throw new ConflictError(path);
+
+      const { url, token, expiresAt } = ctx.uploads.create({ ...args, path });
+      return {
+        upload_url: url,
+        method: "PUT",
+        headers: { [UPLOAD_TOKEN_HEADER]: token },
+        expires_at: new Date(expiresAt).toISOString(),
+        max_bytes: args.size,
+        path,
+        curl: `curl -sS -X PUT -H '${UPLOAD_TOKEN_HEADER}: ${token}' -H 'Content-Type: application/octet-stream' -T '/path/to/local/file' '${url}'`,
+      };
+    },
+  }),
+
+  defineTool({
+    name: "edit_file",
+    title: "Replace text in a file",
+    description:
+      "Replaces one exact passage of a UTF-8 text file without resending the rest. old_text must appear exactly once, whitespace and line breaks included: add surrounding text to make it unique. Prefer this over write_file to change part of an existing file. Pass expected_sha256 (returned by earlier edits) to refuse the change if someone else modified the file.",
+    destructive: true,
+    schema: z.object({
+      path: z.string().describe("Full file path, e.g. /Documents/notes.md"),
+      old_text: z.string().min(1).describe("Exact text to replace"),
+      new_text: z.string().describe("Replacement; empty deletes old_text"),
+      expected_sha256: EXPECTED_SHA256,
+    }),
+    handler: (ctx, args) =>
+      rewriteText(ctx, "edit_file", args.path, args.expected_sha256, (text) => {
+        const at = text.indexOf(args.old_text);
+        if (at < 0) {
+          const hint = text.includes("\r\n") && args.old_text.includes("\n")
+            ? " The file uses Windows line breaks (\\r\\n)."
+            : "";
+          throw new Error(
+            `old_text was not found in the file; nothing was changed.${hint} Read the file and copy the passage exactly.`,
+          );
+        }
+        if (text.indexOf(args.old_text, at + 1) >= 0) {
+          throw new Error(
+            "old_text appears more than once; nothing was changed. Include more surrounding text so it is unique.",
+          );
+        }
+        return text.slice(0, at) + args.new_text + text.slice(at + args.old_text.length);
+      }),
+  }),
+
+  defineTool({
+    name: "append_file",
+    title: "Add text to the end of a file",
+    description:
+      "Adds text to the end of an existing UTF-8 file without resending its contents. The text is added as is: start it with a line break if the file does not end in one. To create a file, use write_file. Pass expected_sha256 to refuse the change if someone else modified the file.",
+    schema: z.object({
+      path: z.string().describe("Full file path, e.g. /Documents/log.md"),
+      content: z.string().min(1).describe("Text to add at the end"),
+      expected_sha256: EXPECTED_SHA256,
+    }),
+    handler: (ctx, args) =>
+      rewriteText(
+        ctx,
+        "append_file",
+        args.path,
+        args.expected_sha256,
+        (text) => text + args.content,
+      ),
   }),
 
   defineTool({

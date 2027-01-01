@@ -1,3 +1,8 @@
+import { randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { type IncomingMessage, request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { pipeline } from "node:stream/promises";
 import { Agent, type Dispatcher } from "undici";
 import type { DsmCredentials } from "./config.js";
 import { SynologyError, describeDsmError, scopeForApi } from "./errors.js";
@@ -29,6 +34,7 @@ type FetchInit = {
   body?: RequestBody;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  maxRetries?: number;
 };
 
 export type RequestOptions = {
@@ -40,6 +46,8 @@ export type RequestOptions = {
   /** Force POST, required when parameters are long (e.g. many file paths). */
   method?: "GET" | "POST";
   timeoutMs?: number;
+  /** Overrides the configured retries, for calls that are not repeatable. */
+  maxRetries?: number;
 };
 
 /** DSM wants scalars as bare strings and structured values as JSON text. */
@@ -302,7 +310,11 @@ export class DsmClient {
     api: string,
     method: string,
     fields: Record<string, unknown>,
-    file: { filename: string; bytes: Uint8Array; contentType?: string },
+    file: {
+      filename: string;
+      bytes: Uint8Array;
+      contentType?: string;
+    },
     options: RequestOptions = {},
   ): Promise<T> {
     return this.withSessionRetry(async () => {
@@ -331,8 +343,90 @@ export class DsmClient {
         method: "POST",
         body: form,
         timeoutMs: options.timeoutMs ?? 120_000,
+        maxRetries: options.maxRetries,
       });
       return this.unwrap(envelope, api, method);
+    });
+  }
+
+  /**
+   * Same call as requestUpload for a file on disk. It uses node:http because
+   * fetch buffers the whole body in memory, whatever the source, and a large
+   * upload would exceed the container's limit. Never retried on network errors.
+   */
+  async requestFileUpload<T = unknown>(
+    api: string,
+    method: string,
+    fields: Record<string, unknown>,
+    file: { filename: string; filePath: string; size: number },
+    timeoutMs: number,
+  ): Promise<T> {
+    return this.withSessionRetry(async () => {
+      const { path, version } = await this.resolve(api);
+      const url = new URL(`/webapi/${path}`, this.credentials.baseUrl);
+      url.search = buildSearchParams({ _sid: this.sid }).toString();
+
+      const boundary = `----synology-mcp-${randomUUID()}`;
+      const parts = Object.entries({ api, version, method, ...fields })
+        .filter(([, value]) => value !== undefined && value !== null)
+        .map(
+          ([key, value]) =>
+            `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${encodeParam(value)}\r\n`,
+        );
+      const filename = file.filename
+        .replace(/\r/g, "%0D")
+        .replace(/\n/g, "%0A")
+        .replace(/"/g, "%22");
+      const head = Buffer.from(
+        `${parts.join("")}--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+      );
+      const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+
+      const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+      const request = send(url, {
+        method: "POST",
+        headers: {
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+          "content-length": head.length + file.size + tail.length,
+        },
+        rejectUnauthorized: !this.credentials.insecureTls,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      try {
+        const answered = new Promise<IncomingMessage>((resolve, reject) => {
+          request.once("response", resolve);
+          request.on("error", reject);
+        });
+        request.write(head);
+        // A failure here destroys the request, which rejects `answered`; if DSM
+        // answered early instead, its response is the one that matters.
+        pipeline(createReadStream(file.filePath), request, { end: false }).then(
+          () => request.end(tail),
+          () => undefined,
+        );
+        const response = await answered;
+        const chunks: Buffer[] = [];
+        for await (const chunk of response) chunks.push(chunk as Buffer);
+        const envelope = parseEnvelope<T>(
+          Buffer.concat(chunks).toString("utf-8"),
+          response.statusCode ?? 0,
+        );
+        return this.unwrap(envelope, api, method);
+      } catch (error) {
+        if (error instanceof SynologyError) throw error;
+        // normalizeNetworkError expects fetch's shape, with the code in `cause`.
+        throw (error as NodeJS.ErrnoException)?.code
+          ? normalizeNetworkError(
+              Object.assign(new Error("upload failed", { cause: error }), {
+                name: (error as Error).name,
+              }),
+              this.credentials.baseUrl,
+            )
+          : error;
+      } finally {
+        request.destroy();
+      }
     });
   }
 
@@ -397,22 +491,16 @@ export class DsmClient {
     init: FetchInit,
   ): Promise<DsmEnvelope<T>> {
     const response = await this.rawFetch(url, init);
-    const text = await response.text();
-    try {
-      return JSON.parse(text) as DsmEnvelope<T>;
-    } catch {
-      throw new Error(
-        `DSM returned a non-JSON response (HTTP ${response.status}). Check that SYNOLOGY_URL points at the DSM web interface and not a reverse proxy that rewrites it.`,
-      );
-    }
+    return parseEnvelope<T>(await response.text(), response.status);
   }
 
   /** Single place where the timeout, TLS agent and retry loop are applied. */
   private async rawFetch(url: URL, init: FetchInit): Promise<Response> {
     const timeoutMs = init.timeoutMs ?? this.credentials.timeoutMs;
+    const maxRetries = init.maxRetries ?? this.credentials.maxRetries;
     let lastError: unknown;
 
-    for (let attempt = 0; attempt <= this.credentials.maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
@@ -426,7 +514,7 @@ export class DsmClient {
         });
 
         // 5xx from DSM is usually transient overload; 4xx is not retryable.
-        if (response.status >= 500 && attempt < this.credentials.maxRetries) {
+        if (response.status >= 500 && attempt < maxRetries) {
           lastError = new Error(`DSM responded with HTTP ${response.status}.`);
           await delay(300 * 2 ** attempt);
           continue;
@@ -434,7 +522,7 @@ export class DsmClient {
         return response;
       } catch (error) {
         lastError = error;
-        if (attempt === this.credentials.maxRetries) break;
+        if (attempt === maxRetries) break;
         await delay(300 * 2 ** attempt);
       } finally {
         clearTimeout(timer);
@@ -442,6 +530,16 @@ export class DsmClient {
     }
 
     throw normalizeNetworkError(lastError, this.credentials.baseUrl);
+  }
+}
+
+function parseEnvelope<T>(text: string, status: number): DsmEnvelope<T> {
+  try {
+    return JSON.parse(text) as DsmEnvelope<T>;
+  } catch {
+    throw new Error(
+      `DSM returned a non-JSON response (HTTP ${status}). Check that SYNOLOGY_URL points at the DSM web interface and not a reverse proxy that rewrites it.`,
+    );
   }
 }
 

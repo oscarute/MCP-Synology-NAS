@@ -1,10 +1,13 @@
 import type { z } from "zod";
 import type { DsmClient } from "./client.js";
 import type { SecurityPolicy } from "./security.js";
+import type { UploadManager } from "./uploads.js";
 
 export type ToolContext = {
   client: DsmClient;
   policy: SecurityPolicy;
+  /** Present only when uploads are configured. */
+  uploads?: UploadManager;
 };
 
 /**

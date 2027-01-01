@@ -13,6 +13,9 @@ export type SecurityOptions = {
   allowedPaths: string[];
   deniedPaths: string[];
   maxReadBytes: number;
+  uploadsEnabled: boolean;
+  /** Narrows create_upload_url further than allowedPaths; empty adds nothing. */
+  uploadPaths: string[];
 };
 
 export class PolicyError extends Error {
@@ -35,6 +38,10 @@ export class SecurityPolicy {
 
   get allowDelete(): boolean {
     return !this.options.readOnly && this.options.allowDelete;
+  }
+
+  get uploadsEnabled(): boolean {
+    return !this.options.readOnly && this.options.uploadsEnabled;
   }
 
   get allowGenericApi(): boolean {
@@ -128,6 +135,30 @@ export class SecurityPolicy {
     return path;
   }
 
+  /**
+   * Stricter than assertPathAllowed, which also accepts the parents of an
+   * allowed folder so they can be browsed: a file must land inside one.
+   */
+  assertFileWritable(input: string): string {
+    const path = this.assertPathAllowed(input);
+    if (/[\u0000-\u001f\u007f]/.test(path)) {
+      throw new PolicyError("Path must not contain control characters.");
+    }
+    if (path.split("/").length < 3) {
+      throw new PolicyError(
+        `"${path}" must name a file inside a shared folder, e.g. /Documents/report.pdf.`,
+      );
+    }
+    assertInside(path, this.options.allowedPaths, "allowed paths");
+    return path;
+  }
+
+  assertUploadPathAllowed(input: string): string {
+    const path = this.assertFileWritable(input);
+    assertInside(path, this.options.uploadPaths, "upload folders");
+    return path;
+  }
+
   assertPathsAllowed(inputs: string[]): string[] {
     return inputs.map((input) => this.assertPathAllowed(input));
   }
@@ -145,8 +176,20 @@ export class SecurityPolicy {
           : "all paths reachable by the DSM account",
       deniedPaths: this.options.deniedPaths,
       maxReadBytes: this.options.maxReadBytes,
+      uploadsEnabled: this.uploadsEnabled,
+      uploadPaths:
+        this.options.uploadPaths.length > 0
+          ? this.options.uploadPaths
+          : "same as allowedPaths",
     };
   }
+}
+
+function assertInside(path: string, folders: string[], label: string): void {
+  if (folders.length === 0 || folders.some((f) => isWithin(path, f))) return;
+  throw new PolicyError(
+    `Refused: "${path}" is outside the ${label} (${folders.join(", ")}).`,
+  );
 }
 
 /** True when `path` equals `base` or sits underneath it. */
